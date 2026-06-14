@@ -1,0 +1,10 @@
+title       = "exoplanet"
+baseURL     = "https://exoplanet-cli.tamnd.com/"
+description = "A command line for exoplanet."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/exoplanet-cli"
