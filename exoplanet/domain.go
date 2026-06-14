@@ -2,76 +2,60 @@ package exoplanet
 
 import (
 	"context"
+	"fmt"
 	"net/url"
-	"strings"
 
 	"github.com/tamnd/any-cli/kit"
-	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes exoplanet as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
-//
-//	import _ "github.com/tamnd/exoplanet-cli/exoplanet"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// exoplanet:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone exoplanet binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the exoplanet driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the exoplanet driver for the kit framework.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, hostnames, and binary identity.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "exoplanet",
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "exoplanet",
-			Short:  "A command line for exoplanet.",
-			Long: `A command line for exoplanet.
+			Short:  "A command line for the NASA Exoplanet Archive.",
+			Long: `A command line for the NASA Exoplanet Archive TAP service.
 
-exoplanet reads public exoplanet data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
+exoplanet queries the public ADQL interface at exoplanetarchive.ipac.caltech.edu,
+shapes the results into clean records, and prints output that pipes into the rest
+of your tools. No API key or registration required.`,
 			Site: Host,
 			Repo: "https://github.com/tamnd/exoplanet-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and all operations onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `exoplanet page` and
-	// `ant get exoplanet://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{Name: "search", Group: "read", List: true,
+		Summary: "Search planets by name fragment",
+		Args:    []kit.Arg{{Name: "name", Help: "planet name fragment (e.g. Kepler)"}}}, searchOp)
 
-	// List op: members of a page, the home of `exoplanet links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// exoplanet://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{Name: "planet", Group: "read", Single: true,
+		Summary: "Get a planet by exact name",
+		Args:    []kit.Arg{{Name: "name", Help: "exact planet name (e.g. \"Kepler-1988 b\")"}}}, planetOp)
+
+	kit.Handle(app, kit.OpMeta{Name: "host", Group: "read", List: true,
+		Summary: "List all planets of a host star",
+		Args:    []kit.Arg{{Name: "name", Help: "host star name (e.g. Kepler-11)"}}}, hostOp)
+
+	kit.Handle(app, kit.OpMeta{Name: "list", Group: "read", List: true,
+		Summary: "List planets by discovery method",
+		Args:    []kit.Arg{{Name: "method", Help: "discovery method (e.g. Transit)"}}}, listOp)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the Client from the kit Config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
+	c := DefaultConfig()
 	if cfg.UserAgent != "" {
 		c.UserAgent = cfg.UserAgent
 	}
@@ -82,92 +66,108 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 		c.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.Timeout = cfg.Timeout
 	}
-	return c, nil
+	return NewClient(c), nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// --- input structs ---
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type searchInput struct {
+	Name   string  `kit:"arg" help:"planet name fragment"`
+	Limit  int     `kit:"flag,inherit" help:"max results"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type planetInput struct {
+	Name   string  `kit:"arg" help:"exact planet name"`
+	Client *Client `kit:"inject"`
+}
+
+type hostInput struct {
+	Name   string  `kit:"arg" help:"host star name"`
+	Limit  int     `kit:"flag,inherit" help:"max results"`
+	Client *Client `kit:"inject"`
+}
+
+type listInput struct {
+	Method string  `kit:"arg" help:"discovery method (e.g. Transit)"`
 	Limit  int     `kit:"flag,inherit" help:"max results"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
-	if err != nil {
-		return mapErr(err)
+func searchOp(ctx context.Context, in searchInput, emit func(*Planet) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+	planets, err := in.Client.SearchByName(ctx, in.Name, limit)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for i := range planets {
+		if err := emit(&planets[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full exoplanet.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized exoplanet reference: %q", input)
+func planetOp(ctx context.Context, in planetInput, emit func(*Planet) error) error {
+	p, err := in.Client.GetPlanet(ctx, in.Name)
+	if err != nil {
+		return err
 	}
-	return "page", id, nil
+	return emit(p)
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
-func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
-		return "", errs.Usage("exoplanet has no resource type %q", uriType)
+func hostOp(ctx context.Context, in hostInput, emit func(*Planet) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 50
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
+	planets, err := in.Client.GetByHost(ctx, in.Name, limit)
+	if err != nil {
+		return err
+	}
+	for i := range planets {
+		if err := emit(&planets[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
+func listOp(ctx context.Context, in listInput, emit func(*Planet) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
 	}
-	return strings.Trim(input, "/")
+	planets, err := in.Client.ListByMethod(ctx, in.Method, limit)
+	if err != nil {
+		return err
+	}
+	for i := range planets {
+		if err := emit(&planets[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
-func mapErr(err error) error {
-	return err
+// Classify turns any accepted input into (type, id).
+func (Domain) Classify(input string) (string, string, error) {
+	return "planet", input, nil
+}
+
+// Locate returns the live https URL for a (type, id).
+func (Domain) Locate(t, id string) (string, error) {
+	switch t {
+	case "planet":
+		return fmt.Sprintf("https://%s/overview?objname=%s", Host, url.QueryEscape(id)), nil
+	default:
+		return fmt.Sprintf("https://%s/overview?objname=%s", Host, url.QueryEscape(id)), nil
+	}
 }
